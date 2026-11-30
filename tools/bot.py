@@ -46,14 +46,14 @@ _DEFAULT_JSON = r"""
     "timing": {
         "cast_to_lift_ms": 6200,
         "lift_to_hold_ms": 800,
-        "hold_ms": 2750,
+        "hold_ms": 2300,
         "adjust_every_ms": 650,
         "cast_verify_ms": 1200,
         "settle_timeout_s": 30
     },
     "freq": {
         "swing_period_ms": 300,
-        "click_per_sec": 5.0,
+        "click_per_sec": 4.2,
         "cps_fast": 8.0,
         "cps_slow": 1.5,
         "click_ms": 80,
@@ -63,12 +63,15 @@ _DEFAULT_JSON = r"""
     },
     "comp": {
         "gap_s": 0.13,
-        "px_per_click": 41,
-        "settle_s": 0.4,
+        "px_per_click": 24,
+        "settle_s": 1.2,
         "aim_offset": 60,
         "band_lo": 20,
         "band_hi": 35,
-        "enabled": true
+        "enabled": true,
+        "high_fill": 1045,
+        "pause_s": 0.5,
+        "pause_cooldown_s": 3.0
     },
     "taps": {
         "lift": [
@@ -134,8 +137,7 @@ _DEFAULT_JSON = r"""
         "tpl": 0.72,
         "arrow": 0.7,
         "panel_cream": 0.18
-    },
-    "input_mode": "adb"
+    }
 }
 """
 
@@ -161,7 +163,7 @@ def load_config(path=None):
                 if isinstance(val, dict) and isinstance(cfg.get(sec), dict):
                     cfg[sec].update(val)
                 else:
-                    cfg[sec] = val          # 顶层标量键（如 input_mode）也要收
+                    cfg[sec] = val          # 顶层标量键也要收
         except Exception:
             pass
     return cfg
@@ -192,6 +194,9 @@ def apply_config(cfg):
     g["SWING_DX"] = int(f["swing_dx"])
 
     g["COMP_ENABLED"] = bool(c.get("enabled", True))
+    g["HIGH_FILL"] = int(c.get("high_fill", HIGH_FILL))
+    g["PAUSE_S"] = float(c.get("pause_s", PAUSE_S))
+    g["PAUSE_COOLDOWN"] = float(c.get("pause_cooldown_s", PAUSE_COOLDOWN))
     g["COMP_GAP_S"] = float(c["gap_s"])
     g["PX_PER_CLICK"] = float(c["px_per_click"])
     g["CATCHUP_SETTLE_S"] = float(c["settle_s"])
@@ -248,24 +253,18 @@ REEL_TOTAL_MS = 110000  # 收线上限 110 秒（游戏单场上限）
 SWIPE_REEL = (1356, 720, 1356, 650, 50)    # 收线上滑：极短极快，为了上高频
 SWIPE_REEL_BIG = (1356, 760, 1356, 400, 260)   # 备用的更长上滑
 
-# 鱼饵面板「使用」按钮：固定点第一行。
-# 关键机制：用光的鱼饵会被游戏整行移除，能用的永远排在最上面。
-PANEL_USE = [(983, 235)]
-
 # ---------- 内部实现常量 ----------
 LIFT_TAPS = 3            # 到点后连点几次提竿（跨越约 0.4s，抵掉加载抖动）
 LIFT_TAP_GAP = 0.18
 CLICK_MS = 80            # 「缓慢点击」每次按住时长
-MAX_REEL_MS = 60000      # 收线阶段最长时长，超过就放弃等结算
 SETTLE_TIMEOUT = 45.0    # 等结算超时
 
 BAR_X0, BAR_X1 = 458, 1102
-BAR_Y0, BAR_Y1 = 70, 104
 BAR_MID0, BAR_MID1 = 78, 98
 THR_LINE = 970           # 阈值竖线
 SAFE_MAX = 1085
+BAR_MIN_RUN = 40        # 填充段最短连续列数（待机反光 23 / 战斗最短条 45 / 常规 435+）
 GROW = 264.0             # px/s（实测：443ms 长按涨 99px）
-ARMBAR_LO = 620          # 条跌破这里才算异常
 SWING_PERIOD_MS = 200    # 摆杆间隔（独立节奏，一直摆）
 REEL_SWIPE_MS = 100      # 收线上滑间隔（独立节奏，小幅补充）
 CLICK_BURST = 1          # 单发即可（press 仅 57ms），批量会让频率设置失效
@@ -274,9 +273,13 @@ CLICK_CPS = 3.0          # 点击频率（独立节奏，与摆杆无关）
 CPS_FAST = 5.0           # 条偏低 → 点击加密
 CPS_SLOW = 2.0           # 条偏高 → 放疏
 CATCHUP_SETTLE_S = 1.2   # 补偿后冷却：0.75s 时条还未稳定，会连补两次直接爆条
-COMP_ENABLED = True      # 是否启用掉线补偿（关掉=纯对抗衰减）
-COMP_GAP_S = 0.13        # 补偿点击间隔
-CPS_MIN = 0.6            # 频率下限（条偏高时减到这里）
+COMP_ENABLED = True      # 启用「降低函数」：条偏高就停手降压（config 会覆盖）
+HIGH_FILL = 1045         # 条到这个读数就暂停加力，压回「刚好张力过大」区间
+PAUSE_S = 0.5            # 暂停点击/上滑的秒数（摆杆继续）
+PAUSE_COOLDOWN = 3.0     # 两次暂停最小间隔，防连续停手把条打掉
+COMP_GAP_S = 0.13        # 兼容保留，不再使用
+SWIPE_ENABLED = True     # 上滑保留：固定时序项
+TARGET_FILL = 1002       # 参考：小格中间（画面「刚好张力过大」对应读数约 1022~1047）
 
 TPL_THR = 0.72
 ARROW_THR = 0.70         # 爆发箭头模板阈值
@@ -290,16 +293,38 @@ START_OVER = 12          # 开局目标 = 竖线+此值（稍微过一点，落�
 SHOT_DELAY_LOSS = 20     # 截图 179ms 期间衰减的量，读到的值要加回这个才是峰值
 CAST_VERIFY_S = 1.2      # 抛竿后多久校验是否生效
 
+# ---------- 斩杀去重 ----------
+# 提示条会在屏幕上停留约 2.6s，而读图每 650ms 一次 —— 不去重会把同一串点 4 遍。
+QTE_SAME_SEQ_COOLDOWN = 3.5   # 同一串序列的冷却（略长于提示条停留时间）
+QTE_ANY_COOLDOWN = 2.0        # 任意两次斩杀点击的最小间隔（防字形抖动换串重判；
+                              # 从点击开始计时，要盖住「点击耗时 + 一次读图间隔」）
+QTE_TAP_GAP = 0.18            # 按序点击间隔
+QTE_ERR_LOG_GAP = 5.0         # 识别异常日志限流，别每 650ms 刷屏
 
-def catchup_clicks(fill, target, px_per_click=None, decay_per_s=123.0, delay_s=1.0):
-    """掉出竖线后要补几次【上滑】。
-    要补的量 = 离目标的距离 + 读图延迟期间条自己掉掉的部分。
-    条每秒自掉约 123px（实测）；一次点按约涨 41px（实测）。
-    补偿与主频率点按叠加运行，幅度要收着，否则叠加过补爆条。
+
+def imread_any(path, flags=cv2.IMREAD_COLOR):
+    """读图片，兼容中文路径。
+
+    Windows 上 cv2.imread 内部走 ANSI fopen，路径含中文直接返回 None
+    （源码方式运行时项目目录就是中文，模板会全部加载失败）。
+    np.fromfile + cv2.imdecode 走内存解码，不受路径编码影响。
     """
-    px = px_per_click if px_per_click else PX_PER_CLICK
-    deficit = (target - fill) + decay_per_s * delay_s
-    return int(max(1, min(12, round(deficit / max(1.0, px)))))
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+    except OSError:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, flags)
+
+
+def should_pause(fill, high=None):
+    """降低函数：条偏高就停手几秒，靠固定衰减压回理想区。
+
+    基准频率本来就略偏加力（条会慢慢涨），所以只需要一个「压高」动作，
+    不需要补低。确定性系统，不用按距离算次数，也不用延迟补偿模型。
+    """
+    return fill >= (HIGH_FILL if high is None else high)
 
 
 def find_use_button(img):
@@ -341,7 +366,9 @@ class VisionWorker(threading.Thread):
         self.count = 0
 
     def run(self):
-        while self.running:
+        # 双保险：除了自己的 running，还要盯主程序的 running，
+        # 否则收线阶段提前 return 时这个线程会一直截图、永久占用 adb 通道
+        while self.running and getattr(self.bot, "running", True):
             try:
                 img = self.bot.shot()
                 fill = bar_state(img)
@@ -368,20 +395,52 @@ PANEL_CREAM_THR = 0.18   # 米色占比超过这个值 = 鱼饵面板打开（�
 
 
 def bar_state(img):
-    """读顶部收线力度条填充右边缘 x。没有条返回 None。"""
-    # 鱼饵面板打开时画面被米色覆盖，会被误判成力度条 → 直接排除
-    if cream_ratio(img) > PANEL_CREAM_THR:
-        return None
+    """读顶部收线力度条填充右边缘 x。没有条返回 None。
+
+    只信固定窄带 (y78:98 / x458:1102)：力度条是所有地图都一样的 UI。
+    不再用全帧米色占比无条件排除 —— 亮色地图和「张力过高」全屏亮光实测
+    能把 cream_ratio 拉到 0.24~0.34，但力度条仍清晰可读，旧逻辑会把这些
+    关键帧误判成「鱼饵面板打开」直接丢弃读数（实测 3 帧：run2/f0246、
+    run2/f0290、demo/f0346，连续高亮段都是 491 列）。
+    面板真的打开时战斗 HUD 被盖住，窄带读不到条，靠 BAR_MIN_RUN 自然返回 None。
+    """
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     V = hsv[:, :, 2].astype(int)
     S = hsv[:, :, 1].astype(int)
-    core = V[BAR_Y0:BAR_Y1, BAR_X0:BAR_X1]
-    if (core < 145).mean() < 0.20:
-        return None
+    # 判据：力度条是一整段【连续】的高亮高饱和填充。
+    # 旧判据用"暗色占比"在夜晚钓点会误判（背景深蓝占比 0.75），已废弃。
+    # 实测：新钓点待机最长连续段 23 列（零星反光），真实力度条 435~491 列。
     rv = np.median(V[BAR_MID0:BAR_MID1, BAR_X0:BAR_X1], axis=0)
     rs = np.median(S[BAR_MID0:BAR_MID1, BAR_X0:BAR_X1], axis=0)
-    idx = np.where((rv > 150) & (rs > 85))[0]
-    return int(idx.max() + BAR_X0) if len(idx) >= 10 else BAR_X0
+    bits = ((rv > 150) & (rs > 85)).astype(np.int8)
+    best = cur = 0
+    start = best_start = 0
+    for i, b in enumerate(bits):
+        if b:
+            if cur == 0:
+                start = i
+            cur += 1
+            if cur > best:
+                best, best_start = cur, start
+        else:
+            cur = 0
+    if best < BAR_MIN_RUN:
+        return None                     # 没有连续填充段 → 不是力度条
+    # 右边缘 = 从最长连续段起点向右扫，允许累计 ≤25px 间隙的最后一列。
+    # 旧写法只取 seg_end+20 以内的高亮列：阈值竖线/刻度会把填充切成两段，
+    # 最长段往往是左半段，右半段被整段丢弃 —— 真机实测报 1005、真实右边缘
+    # 1059，偏低 54px，条已越过 1045 爆线点，脚本还当它在理想区继续 5/s 加力。
+    # 竖线只有几列宽，25px 间隙足够跨过；空槽里的零星反光离主段更远，
+    # 会被截断，不会把条读成满的。
+    last, gap = best_start + best - 1, 0
+    for i in range(best_start + best, len(bits)):
+        if bits[i]:
+            last, gap = i, 0
+        else:
+            gap += 1
+            if gap > 25:
+                break
+    return int(last + BAR_X0)
 
 
 class StopBot(Exception):
@@ -401,7 +460,7 @@ class FishingBot:
         self.tpl = {}
         for name in ("cast", "start2", "start3", "again"):
             p = os.path.join(tpl_root(), f"{name}.png")
-            img = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+            img = imread_any(p, cv2.IMREAD_GRAYSCALE)
             if img is None:
                 raise FileNotFoundError(f"缺模板 {p}")
             self.tpl[name] = img
@@ -410,11 +469,15 @@ class FishingBot:
         self.max_cycles = 10
         self.running = True
         self._last_bgr = None
+        # 斩杀去重状态：同一串序列只点一次
+        self._qte_last_seq = None
+        self._qte_last_at = 0.0
+        self._qte_err_at = 0.0
         # 爆发「向上箭头」模板：只有它出现才上滑（实测上滑不加力，只能当进阶触发）
         self.arrow_tpl = None
         ap = os.path.join(tpl_root(), "arrow.png")
         if os.path.exists(ap):
-            a = cv2.imread(ap, cv2.IMREAD_GRAYSCALE)
+            a = imread_any(ap, cv2.IMREAD_GRAYSCALE)
             if a is not None:
                 self.arrow_tpl = a
         self.m.wake()
@@ -540,8 +603,8 @@ class FishingBot:
             time.sleep(CAST_VERIFY_S)
             img = self.shot()
             if cream_ratio(img) > PANEL_CREAM_THR:
-                # 点到了鱼饵图标，面板被打开 → 先关掉再重来
-                self.log("  ! 误触开了鱼饵面板 → 关掉重试")
+                # 鱼饵面板 = 换饵流程：默认选第一个可用鱼饵，选完面板自动关
+                self.log("  · 鱼饵面板 → 换饵（第一个可用鱼饵）后重试")
                 self.close_panel()
                 continue
             if not self.is_idle(img):
@@ -576,10 +639,21 @@ class FishingBot:
         time.sleep(t["lift_to_hold_ms"] / 1000.0)
         img = self.shot()
         if cream_ratio(img) > PANEL_CREAM_THR:
-            self.log("  ! 面板开着（误触）→ 关掉并跳过收线")
+            self.log("  ! 鱼饵面板未关（换饵未完成）→ 跳过收线，等结算")
             self.close_panel()
             return self.wait_settle(t0)
-        if bar_state(img) is None:
+        fill0 = bar_state(img)
+        if fill0 is None:
+            # 战斗刚开局的力度条很短（最短实测 45 列，接近阈值），
+            # 且可能比 lift_to_hold_ms 出现得晚，多等最多 1.5s 再判
+            for _k in range(3):
+                time.sleep(0.5)
+                img = self.shot()
+                fill0 = bar_state(img)
+                if fill0 is not None:
+                    self.log(f"  · 提竿后延迟 {(_k+1)*0.5:.1f}s 才读到力度条 {fill0}")
+                    break
+        if fill0 is None:
             self.log("  ! 没进入战斗（提竿失效）→ 跳过收线，等结算")
             return self.wait_settle(t0)
         # 开局收线：边按边读图，到"竖线稍微过一点"就停。
@@ -609,19 +683,41 @@ class FishingBot:
 
     def _try_qte(self, img):
         """斩杀：黄条位置出现 上/下/左/右/风/火/电/雷 的有序序列。
-        只读这一串字符；按键坐标固定，不用读图。"""
+        只读这一串字符；按键坐标固定，不用读图。
+
+        返回 "click" / "cooldown" / False：
+          "click"    已按序点击
+          "cooldown" 识别到序列但正在冷却，不点 —— 但仍是斩杀帧，
+                     主流程要按斩杀处理，否则会被误判成「条掉光」触发长按
+          False      这一帧不是斩杀
+        """
         try:
             import qte
             pts, seq, lo = qte.solve(img)
-        except Exception:
+        except Exception as e:
+            # 别静默吞：模板缺失 / 模块导入失败 / 数组越界都要看得见，但限流防刷屏
+            now = time.time()
+            if now - getattr(self, "_qte_err_at", 0.0) > QTE_ERR_LOG_GAP:
+                self._qte_err_at = now
+                self.log(f"    ! 斩杀识别异常 {type(e).__name__}: {e}")
             return False
         if not seq:
             return False
+        key = "".join(seq)
+        now = time.perf_counter()
+        last_at = getattr(self, "_qte_last_at", 0.0)
+        if last_at and now - last_at < QTE_ANY_COOLDOWN:
+            return "cooldown"
+        if (last_at and key == getattr(self, "_qte_last_seq", None)
+                and now - last_at < QTE_SAME_SEQ_COOLDOWN):
+            return "cooldown"
+        self._qte_last_seq = key
+        self._qte_last_at = now
         self.log(f"    ✦ 斩杀 {' '.join(seq)}（{lo:.2f}）→ 按序点击")
-        for pt, k in zip(pts, seq):
+        for pt in pts:
             self.tap(pt, 70)
-            time.sleep(0.18)
-        return True
+            time.sleep(QTE_TAP_GAP)
+        return "click"
 
     def swipe_reel(self):
         """收线上滑（每 reel_swipe_ms 一次的小幅补充）"""
@@ -654,35 +750,37 @@ class FishingBot:
         self.m.swipe(cx, cy, cx + dx, cy, SWING_MS)
 
     def reel_phase(self, over=False):
-        """收线阶段：两条【完全独立】的节奏
-             摆杆  ：一直左摆右摆，按 swing_period_ms 自己走，与点击无关
-             点击  ：按 click_per_sec 自己走，与摆杆无关
-             读图  ：每 adjust_every_ms 一次，只用来【调点击频率】+ 检斩杀 + 检爆发箭头
-             掉出竖线时做一次补偿（补固定次数，间隔 comp.gap_s）
+        """收线阶段 —— 纯时序标定版。
+
+        力度条是确定性系统：点击 +a、长按 +b/s、衰减 -c/s，全是固定值。
+        所以本阶段：
+            摆杆  ：固定周期，一直摆（游戏机制要求，不加力）
+            点击  ：固定 CLICK_CPS，全程不变，用来对抗衰减
+            上滑  ：固定 reel_swipe_ms 节奏，不受读数门控（加力是固定值，计入平衡）
+            读图  ：只记录条位 + 检斩杀/结算，**不用读数做任何控制**
+                    （读图/截图延迟大，本阶段靠人看画面反馈来标定衰减速度）
+        降低函数：读图发现条偏高就停手 PAUSE_S 秒压回去，其余全靠时序。
         """
         t = self.t
         self._battle_t0 = time.perf_counter()
         adj_gap = max(200, t["adjust_every_ms"]) / 1000.0
         swing_gap = max(60, SWING_PERIOD_MS) / 1000.0
-        cps = CLICK_CPS
         end = time.perf_counter() + REEL_TOTAL_MS / 1000.0
 
         swing_right = False
-        clicks = swings = adj_n = in_band = arrows = swipes = 0
-        pending = 0            # 待补的补偿次数（叠加到主节奏里，不单独阻塞）
-        none_hits = 0          # 连续读不到条的次数（防特效遮挡误判掉光）
+        clicks = swings = adj_n = swipes = 0
+        pause_until = 0.0      # 降压暂停截止时刻
+        last_pause = 0.0       # 上次暂停时刻，用于冷却
         vision = VisionWorker(self, t["adjust_every_ms"])
+        self._vision = vision          # 挂到实例上，run() 的 finally 能兜底清理
         vision.start()
         last_ts = 0.0
         next_swipe = time.perf_counter()
         next_swing = time.perf_counter()      # 立刻开始摆
         next_click = time.perf_counter()
         next_adj = time.perf_counter() + adj_gap
-        allow_click = not over    # 上滑是否允许（超阈值停上滑）
-        target_cps = CLICK_CPS if not over else LOW_CPS
-        last_note = ""
 
-        while time.perf_counter() < end:
+        while time.perf_counter() < end and self.running:
             # --- 节奏 1：摆杆（独立，一直摆）---
             if time.perf_counter() >= next_swing:
                 self.swing(swing_right)
@@ -690,32 +788,22 @@ class FishingBot:
                 swings += 1
                 next_swing = time.perf_counter() + swing_gap
 
-            # --- 节奏 2：点击收线 ---
-            #     带内 → 正常频率；超出竖线 → 不归零，降到保底频率，
-            #     否则停手期间条按 112px/s 纯衰减自由下落（实测 1 秒掉 111px）
-            if time.perf_counter() >= next_click:
-                cur_cps = target_cps
-                self.click_reel(CLICK_BURST)
-                clicks += CLICK_BURST
-                # 补偿叠加：在原有对抗之上多补一下，不打断主节奏
-                # 关键：条一旦超过降速线就必须停补，否则 3 次补偿 = +129px 直接爆线
-                if pending > 0:
-                    if allow_click:
-                        self.click_reel(CLICK_BURST)
-                        clicks += CLICK_BURST
-                        pending -= 1
-                    else:
-                        pending = 0          # 条太高，放弃剩余补偿，防止一下顶爆
-                next_click = time.perf_counter() + 1.0 / max(0.2, cur_cps)
+            now = time.perf_counter()
+            paused = now < pause_until
+            # --- 节奏 2：固定频率点击。暂停期间不点，但节奏照常往后推，
+            #     否则解除暂停会补一波点击把条顶回去。
+            if now >= next_click:
+                if not paused:
+                    self.click_reel(CLICK_BURST)
+                    clicks += CLICK_BURST
+                next_click = now + 1.0 / max(0.2, CLICK_CPS)
 
-            # --- 节奏 2b：上滑（每 reel_swipe_ms 一次）。
-            #     条超阈值时必须和点击一起停：单次上滑加力很小，但 10/s 累积起来
-            #     照样把条往上推（实测停手 7 秒反而从 1028 涨到 1100）。
-            if time.perf_counter() >= next_swipe:
-                if allow_click:
+            # --- 节奏 2b：固定节奏上滑（暂停期间同样停）---
+            if SWIPE_ENABLED and now >= next_swipe:
+                if not paused:
                     self.swipe_reel()
                     swipes += 1
-                next_swipe = time.perf_counter() + REEL_SWIPE_MS / 1000.0
+                next_swipe = now + REEL_SWIPE_MS / 1000.0
 
             # --- 节奏 3：读图（调频率 / 斩杀 / 爆发）---
             if time.perf_counter() >= next_adj:
@@ -728,107 +816,51 @@ class FishingBot:
                 if fill is not None:
                     self._last_fill = fill
 
+                # 结算判定只看「再钓一次」按钮，与力度条无关。
+                # 放在斩杀之前：冷却中的斩杀帧也要能正常结束战斗。
+                if self.is_settle(img):
+                    self.log(f"    · 战斗结束（摆杆{swings} 点击{clicks} 上滑{swipes} 微调{adj_n}）")
+                    return
+
                 # 黄条消失可能不是结束，而是进了斩杀（黄条位置换成字符）
-                if self._try_qte(img):
-                    next_swing = time.perf_counter() + swing_gap   # 斩杀期间不摆杆
+                qte_state = self._try_qte(img)
+                if qte_state:
+                    # 斩杀期间只按提示键。_try_qte 会阻塞约 0.7s，若不清节奏，
+                    # 醒来后点击/上滑/摆杆全部「已到期」会一起补一波，把条顶爆。
+                    # 四条节奏统一从点击结束后重新起算，排队补偿也清掉。
+                    now = time.perf_counter()
+                    next_swing = now + swing_gap
+                    next_click = now + 1.0 / max(0.2, CLICK_CPS)
+                    next_swipe = now + REEL_SWIPE_MS / 1000.0
+                    next_adj = now + adj_gap
                     continue
 
                 if fill is None:
-                    # 抗误判：条区域被特效遮挡时也会返回 None，最多再确认两次
-                    for _k in range(2):
-                        time.sleep(0.15)
-                        fill2 = bar_state(self.shot())
-                        if fill2 is not None:
-                            fill = fill2      # 瞬时遮挡，继续正常流程
-                            break
-                if fill is None:
-                    # 条消失 → 可能是斩杀/掉光/结算。先无条件存一帧供离线分析，
-                    # 这样即使识别失败也能拿到斩杀现场（限流 1.5s 一张）
-                    if time.time() - getattr(self, "_last_dump", 0) > 1.5:
-                        self._last_dump = time.time()
-                        try:
-                            d = os.path.join(os.path.dirname(os.path.dirname(
-                                os.path.abspath(__file__))), "shots", "qte_live")
-                            os.makedirs(d, exist_ok=True)
-                            cv2.imwrite(os.path.join(d, f"q_{int(time.time())}.png"), img)
-                        except Exception:
-                            pass
-                    none_hits += 1
-                    # 条消失有三种可能：① 结算 ② 真掉光 ③ 特效遮挡
-                    # 连续 3 次读不到才认为真掉光，单次是遮挡
-                    if none_hits < 3:
-                        continue
-                    none_hits = 0
-                    if self.is_settle(img):
-                        self.log(f"    · 战斗结束（摆杆{swings} 点击{clicks} 上滑{swipes} 微调{adj_n} 爆发{arrows}）")
-                        return
-                    # ② 条掉光 → 重新长按顶回竖线后面，再继续按频率操作
-                    self.log(f"    ! 条掉光 → 重新长按 {t['hold_ms']}ms 恢复")
-                    self.hold(t["hold_ms"])
-                    allow_click = False
-                    next_adj = time.perf_counter() + CATCHUP_SETTLE_S
+                    # 读不到条就不降压、不长按恢复（结算/斩杀/遮挡），保持纯时序。
+                    if adj_n <= 2 or adj_n % 5 == 0:
+                        self.log("    · 读图: 条读不到（结算/斩杀/遮挡），跳过降压")
                     continue
 
-                # 爆发箭头 → 上滑（进阶）
-                if self.arrow_tpl is not None:
-                    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                    sc = float(cv2.matchTemplate(g, self.arrow_tpl,
-                                                 cv2.TM_CCOEFF_NORMED).max())
-                    if sc >= ARROW_THR:
-                        arrows += 1
-                        self.log(f"    ⇧ 爆发箭头（{sc:.2f}）→ 上滑")
-                        self.actions += 1
-                        if not self.dry:
-                            self.m.swipe(*SWIPE_REEL_BIG)
-                        continue
-
-                # 读图本身要 ~200ms，这期间没点击，条会掉约 22px。
-                # 读完立刻补一下，抹平这个锯齿，避免"莫名掉一截"。
-                self.click_reel(1)
-                clicks += 1
-
-                # 力度条控制：目标是让小格（竖线~安全线）中间，约 1000
-                # 高于竖线不再硬停，改成按超出量线性降频 —— 条越高点得越慢，
-                # 自然收敛回小格中间；硬停会导致条按 112px/s 自由下落。
-                allow_click = fill <= THR_LINE + BAND_HI_ON
-                target_cps = CLICK_CPS if allow_click else LOW_CPS
-
-                if fill < THR_LINE - BAND_LO_OFF:
-                    # 低于竖线：这是"掉出"，不能算小格内
-                    if COMP_ENABLED:
-                        # 不用长按：鱼挣扎时 570ms 只涨 13px，等它突然生效就过冲到 1045 爆条。
-                        # 排队点击温和得多，且不会一口气顶爆。
-                        n = min(3, catchup_clicks(fill, THR_LINE + AIM_OFFSET,
-                                                  delay_s=max(200, t["adjust_every_ms"]) / 1000.0))
-                        pending = min(40, pending + n)
-                        cps = CPS_FAST
-                        target_cps = CPS_FAST
-                        note = f"低于竖线→排 {n} 次补偿+加速"
-                    else:
-                        cps = CPS_FAST
-                        target_cps = CPS_FAST
-                        note = "掉出竖线→加速"
-                else:
-                    cps = CLICK_CPS
-                    target_cps = CLICK_CPS
-                    in_band += 1
-                    note = "小格内→基准"
-                if not allow_click:
-                    note = "超出竖线→停手"
-                if note != last_note or adj_n % 4 == 0:
-                    state = "点击中" if allow_click else "停手等回落"
-                    self.log(f"    · 条{fill}（竖线{THR_LINE}）{note}"
-                             f"  {state} {cps:.1f}/s  小格内 {in_band}/{adj_n}")
-                    last_note = note
+                # 降低函数 —— 读图的唯一用途：条偏高就停手几秒，
+                # 靠固定衰减压回「刚好张力过大」区间。不补低、不改频率、
+                # 不提速、不长按恢复。摆杆照常（游戏机制要求）。
+                now_c = time.perf_counter()
+                if (COMP_ENABLED and should_pause(fill)
+                        and now_c - last_pause >= PAUSE_COOLDOWN):
+                    pause_until = now_c + PAUSE_S
+                    last_pause = now_c
+                    self.log(f"    · 降压 条{fill} → 停手 {PAUSE_S:.1f}s")
+                elif adj_n == 1 or adj_n % 4 == 0:
+                    self.log(f"    · 读图{adj_n:>2}: 条{fill}  固定点击{CLICK_CPS:.2f}/s"
+                             f"  上滑{REEL_SWIPE_MS}ms  （未触发降压）")
 
         vision.stop()
-        self.log(f"    · 收线到时（摆杆{swings} 点击{clicks} 上滑{swipes} 微调{adj_n} 爆发{arrows}）"
-                 f"  小格内 {in_band}/{adj_n}")
+        self.log(f"    · 收线到时（摆杆{swings} 点击{clicks} 上滑{swipes} 微调{adj_n}）")
 
     def wait_settle(self, t0):
         """轮询等结算弹窗（0.5s 一次），到了就点「再钓一次」。"""
         deadline = time.perf_counter() + SETTLE_TIMEOUT
-        while time.perf_counter() < deadline:
+        while time.perf_counter() < deadline and self.running:
             img = self.shot()
             if self.is_settle(img):
                 return True
@@ -840,6 +872,13 @@ class FishingBot:
         return False
 
     # ---------- 主循环 ----------
+    def stop(self):
+        """停止：置标志 + 立即掐掉后台视觉线程，让长循环下一轮就退出。"""
+        self.running = False
+        v = getattr(self, "_vision", None)
+        if v is not None:
+            v.stop()
+
     def run(self, max_cycles=10, duration=None):
         self.max_cycles = max_cycles
         t0 = time.time()
@@ -892,6 +931,10 @@ class FishingBot:
         except AdbError as e:
             self.log(f"✗ adb: {e}")
         finally:
+            v = getattr(self, "_vision", None)
+            if v is not None:
+                v.stop()
+                self._vision = None
             self.log(f"结束: {self.cycles} 轮, {self.actions} 次操作")
 
 

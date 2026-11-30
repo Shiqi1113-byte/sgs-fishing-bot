@@ -45,7 +45,10 @@ FIELDS = [
         ("swing_dx", "摆杆左右幅度", "px", int),
     ]),
     ("comp", [
-        ("enabled", "启用掉线补偿(1/0)", "", int),
+        ("enabled", "启用降压(1/0)", "", "bool"),
+        ("high_fill", "降压触发条位", "px", int),
+        ("pause_s", "降压停手时长", "s", float),
+        ("pause_cooldown_s", "降压冷却", "s", float),
         ("gap_s", "补偿点击间隔", "s", float),
         ("px_per_click", "一次点击涨多少", "px", float),
         ("settle_s", "补偿后等生效", "s", float),
@@ -89,6 +92,8 @@ def fmt(v, typ):
         return f"{v[0]},{v[1]}"
     if typ == "swipe":
         return ",".join(str(x) for x in v)
+    if typ == "bool":
+        return "1" if v else "0"
     return str(v)
 
 
@@ -105,6 +110,8 @@ def parse(text, typ):
         return [int(float(p)) for p in parts]
     if not parts:
         raise ValueError("空")
+    if typ == "bool":
+        return parts[0].lower() not in ("0", "false", "no", "off")
     if typ is int:
         return int(float(parts[0]))
     return float(parts[0])
@@ -348,10 +355,15 @@ class App:
 
     def stop(self):
         if self.bot:
-            self.bot.running = False
+            self.bot.stop()          # 内部会置 running=False 并停掉后台视觉线程
             self.log("■ 收到停止指令…")
 
     def on_close(self):
+        # 关窗口时自动保存，避免用户改完忘记点「保存参数」
+        try:
+            self.save_cfg(silent=True)
+        except Exception:
+            pass
         self.stop()
         time.sleep(0.2)
         self.root.destroy()

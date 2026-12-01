@@ -2,32 +2,27 @@
   "timing": {
     "cast_to_lift_ms": 6200,
     "lift_to_hold_ms": 800,
-    "hold_ms": 2300,
+    "hold_ms": 2600,
     "adjust_every_ms": 650,
     "cast_verify_ms": 1200,
     "settle_timeout_s": 30.0
   },
   "freq": {
     "swing_period_ms": 300,
-    "click_per_sec": 4.2,
-    "cps_fast": 8.0,
-    "cps_slow": 1.5,
+    "click_per_sec": 3.2,
     "click_ms": 80,
     "swing_ms": 80,
     "swing_dx": 150,
     "reel_swipe_ms": 300
   },
   "comp": {
-    "gap_s": 0.13,
-    "px_per_click": 24.0,
-    "settle_s": 1.2,
-    "aim_offset": 50,
-    "band_lo": 20,
-    "band_hi": 35,
     "enabled": true,
-    "high_fill": 1045,
     "pause_s": 0.5,
-    "pause_cooldown_s": 3.0
+    "pause_cooldown_s": 2.0,
+    "boost_cps": 4.2,
+    "boost_s": 1.0,
+    "high_px": 1045,
+    "low_px": 950
   },
   "taps": {
     "lift": [
@@ -63,13 +58,6 @@
       360,
       260
     ],
-    "reel_big": [
-      1356,
-      760,
-      1356,
-      400,
-      260
-    ],
     "reel": [
       1356,
       720,
@@ -80,18 +68,10 @@
   },
   "bar": {
     "thr_line": 970,
-    "x0": 458,
-    "x1": 1102,
-    "y0": 70,
-    "y1": 104,
-    "mid0": 78,
-    "mid1": 98,
-    "safe_max": 1085,
-    "grow": 264.0
+    "safe_max": 1085
   },
   "thr": {
     "tpl": 0.72,
-    "arrow": 0.7,
     "panel_cream": 0.18
   }
 }

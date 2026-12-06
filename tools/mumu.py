@@ -131,12 +131,17 @@ class MuMu:
         return int(m.group(1)), int(m.group(2))
 
     def foreground(self) -> str:
+        """当前前台包名。不同 Android 版本 dumpsys 字段不同，逐个兜底。"""
         try:
             out = self._run(["shell", "dumpsys", "window"])
-            m = re.search(r"mCurrentFocus=Window\{\S+ \S+ ([^/]+)/", out)
-            return m.group(1) if m else ""
         except AdbError:
             return ""
+        for pat in (r"mCurrentFocus=Window\{\S+ \S+ ([^/\s]+)/",
+                    r"mFocusedApp=.*?([A-Za-z][\w]*(?:\.[\w]+)+)/"):
+            m = re.search(pat, out)
+            if m:
+                return m.group(1)
+        return ""
 
     # ---------- 截图 ----------
     def shot(self) -> np.ndarray:

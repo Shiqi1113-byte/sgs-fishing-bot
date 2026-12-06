@@ -257,6 +257,28 @@ START_OVER = 12          # 开局目标 = 竖线+此值（稍微过一点，落�
 SHOT_DELAY_LOSS = 20     # 截图 179ms 期间衰减的量，读到的值要加回这个才是峰值
 CAST_VERIFY_S = 1.2      # 抛竿后多久校验是否生效
 
+# ---------- 前台校验（不绑渠道） ----------
+# 原来死认 4399 渠道包名 com.bf.sgs.hdexp.m4399，其它渠道服一律被判「前台不是游戏」。
+# 改成前缀匹配：只要是三国杀任意渠道的包名就放行，4399 只是其中一种后缀。
+FOREGROUND_PKGS = (
+    "com.bf.sgs",             # 三国杀移动版全渠道（官服 / .m4399 / .mi / .huawei / .oppo …）
+    "com.tencent.tmgp.sgs",   # 应用宝渠道
+    "com.sanguosha",          # 其它发行包
+)
+
+
+def is_game_foreground(pkg) -> bool:
+    """前台包名是否属于游戏。
+
+    空串（dumpsys 解析不到 / 正在切窗口）一律放行，避免误杀；
+    真正跑错界面时，后面的模板匹配（抛竿按钮、力度条）也会兜住。
+    """
+    pkg = (pkg or "").strip().lower()
+    if not pkg:
+        return True
+    return any(pkg == p or pkg.startswith(p + ".") for p in FOREGROUND_PKGS)
+
+
 # ---------- 斩杀去重 ----------
 # 提示条会在屏幕上停留约 2.6s，而读图每 650ms 一次 —— 不去重会把同一串点 4 遍。
 QTE_SAME_SEQ_COOLDOWN = 3.5   # 同一串序列的冷却（略长于提示条停留时间）
@@ -896,8 +918,9 @@ class FishingBot:
                 if duration and time.time() - t0 > duration:
                     self.log("✓ 到时")
                     break
-                if self.m.foreground() not in ("com.bf.sgs.hdexp.m4399", ""):
-                    raise StopBot("前台不是游戏")
+                fg = self.m.foreground()
+                if not is_game_foreground(fg):
+                    raise StopBot(f"前台不是游戏（当前前台 {fg or '未知'}）")
                 got = self.one_cycle()
                 if got:
                     self.cycles += 1

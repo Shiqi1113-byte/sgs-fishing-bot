@@ -15,7 +15,7 @@
 | 模拟器 | MuMu Player 12 |
 | adb | `<MuMu安装目录>/nx_main/adb.exe` |
 | 设备地址 | `127.0.0.1:16384` |
-| 游戏包名 | `com.bf.sgs.hdexp.m4399`（4399 渠道服） |
+| 游戏包名 | 任意渠道服（4399 / 官服 / 小米 / 华为 / OPPO / vivo / B站 / 应用宝 …），自动识别，不再绑定单一渠道 |
 | 分辨率 | **1600×900 横屏**（其他尺寸会拒绝运行） |
 
 Python 依赖：`opencv-python-headless`、`numpy`

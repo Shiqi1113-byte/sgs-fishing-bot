@@ -73,5 +73,6 @@
   "thr": {
     "tpl": 0.72,
     "panel_cream": 0.18
-  }
+  },
+  "max_cycles": 10
 }

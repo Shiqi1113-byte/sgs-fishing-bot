@@ -98,13 +98,20 @@ class MuMu:
         return r.stdout if binary else r.stdout.decode("utf-8", "ignore")
 
     def _connect(self) -> str:
-        # 已在线的直接复用
+        # 已在线的直接复用；优先选 MuMu 端口，避免多开时选到别的设备
         try:
             out = self._run(["devices"], timeout=8)
+            devs = []
             for line in out.splitlines()[1:]:
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == "device":
-                    return parts[0]
+                    devs.append(parts[0])
+            for port in _ADB_PORTS:
+                s = f"127.0.0.1:{port}"
+                if s in devs:
+                    return s
+            if devs:
+                return devs[0]
         except AdbError:
             pass
         for port in _ADB_PORTS:

@@ -262,7 +262,7 @@ CAST_VERIFY_S = 1.2      # 抛竿后多久校验是否生效
 QTE_SAME_SEQ_COOLDOWN = 3.5   # 同一串序列的冷却（略长于提示条停留时间）
 QTE_ANY_COOLDOWN = 2.0        # 任意两次斩杀点击的最小间隔（防字形抖动换串重判；
                               # 从点击开始计时，要盖住「点击耗时 + 一次读图间隔」）
-QTE_TAP_GAP = 0.18            # 按序点击间隔
+QTE_TAP_GAP = 0.15            # 按序点击间隔（整串打包进一条 adb shell，8 字约 1.3~1.5s 点完）
 QTE_ERR_LOG_GAP = 5.0         # 识别异常日志限流，别每 650ms 刷屏
 
 
@@ -331,11 +331,13 @@ class VisionWorker(threading.Thread):
         self.latest = None
         self.running = True
         self.count = 0
+        self._stop_ev = threading.Event()
 
     def run(self):
         # 双保险：除了自己的 running，还要盯主程序的 running，
         # 否则收线阶段提前 return 时这个线程会一直截图、永久占用 adb 通道
         while self.running and getattr(self.bot, "running", True):
+            t0 = time.perf_counter()
             try:
                 img = self.bot.shot()
                 fill = bar_state(img)
@@ -343,10 +345,17 @@ class VisionWorker(threading.Thread):
                 self.count += 1
             except Exception:
                 pass
-            time.sleep(self.interval)
+            # 固定节拍：截图耗时也算进周期，实际间隔才是 adjust_every_ms
+            wait = max(0.0, self.interval - (time.perf_counter() - t0))
+            if self._stop_ev.wait(wait):
+                break
 
     def stop(self):
         self.running = False
+        self._stop_ev.set()
+        self.latest = None
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=1.0)
 
 
 def cream_ratio(img):
@@ -436,6 +445,8 @@ class FishingBot:
         self.max_cycles = 10
         self.running = True
         self._last_bgr = None
+        self._last_fill = None
+        self._battle_t0 = None
         # 斩杀去重状态：提示条「出现→消失」算一轮，一轮只点一次。
         # 不能只靠序列字符串去重：读错一个字就变新串，会对同一串再点一遍。
         self._qte_last_seq = None
@@ -551,6 +562,8 @@ class FishingBot:
     def one_cycle(self):
         t = self.t
         t0 = time.perf_counter()
+        self._battle_t0 = None
+        self._last_fill = None
 
         # 每轮重置斩杀状态：上一轮若在斩杀后直接结算，可能没读到「提示条消失」帧，
         # 不复位会锁住下一轮，导致整轮斩杀不点。
@@ -695,10 +708,21 @@ class FishingBot:
         self._qte_last_at = now
         self._qte_done = True
         self.log(f"    ✦ 斩杀 {' '.join(seq)}（置信 {conf:.2f}）→ 按序点击")
-        for pt in pts:
-            self.tap(pt, 70)
-            time.sleep(QTE_TAP_GAP)
+        self.qte_tap_all(pts)
         return "click"
+
+    def qte_tap_all(self, pts):
+        """整串 QTE 点击塞进一条 adb shell，省掉每字一次 adb.exe 启动。
+        7~8 字的提示条时间窗很紧，逐字 spawn 进程会超时只点出前 6 个。"""
+        self.actions += len(pts)
+        if self.dry:
+            return
+        segs = []
+        for i, (x, y) in enumerate(pts):
+            segs.append(f"input tap {int(x)} {int(y)}")
+            if i < len(pts) - 1:
+                segs.append(f"sleep {QTE_TAP_GAP:.3f}")
+        self.m._run(["shell", "; ".join(segs)], timeout=20)
 
     def swipe_reel(self):
         """收线上滑（每 reel_swipe_ms 一次的小幅补充）"""
@@ -731,6 +755,16 @@ class FishingBot:
         self.m.swipe(cx, cy, cx + dx, cy, SWING_MS)
 
     def reel_phase(self, over=False):
+        """收线阶段入口：无论正常返回（结算）还是异常退出，都保证停掉视觉线程。"""
+        try:
+            return self._reel_phase(over=over)
+        finally:
+            v = getattr(self, "_vision", None)
+            if v is not None:
+                v.stop()
+                self._vision = None
+
+    def _reel_phase(self, over=False):
         """收线阶段 —— 纯时序标定版。
 
         力度条是确定性系统：点击 +a、长按 +b/s、衰减 -c/s，全是固定值。
@@ -746,7 +780,6 @@ class FishingBot:
         """
         t = self.t
         self._battle_t0 = time.perf_counter()
-        adj_gap = max(200, t["adjust_every_ms"]) / 1000.0
         swing_gap = max(60, SWING_PERIOD_MS) / 1000.0
         end = time.perf_counter() + REEL_TOTAL_MS / 1000.0
 
@@ -755,6 +788,12 @@ class FishingBot:
         pause_until = 0.0      # 降压暂停截止时刻
         last_pause = 0.0       # 上次暂停时刻，用于冷却
         boost_until = 0.0      # 增压截止时刻（仍偏低会自动续期）
+        if over:
+            # 开局落点已经贴到 SAFE_MAX：先停手靠衰减压回去，别立刻继续点击
+            t_over = time.perf_counter()
+            pause_until = t_over + PAUSE_S
+            last_pause = t_over
+            self.log(f"    · 开局条过高 → 先停手 {PAUSE_S:.1f}s 等衰减")
         vision = VisionWorker(self, t["adjust_every_ms"])
         self._vision = vision          # 挂到实例上，run() 的 finally 能兜底清理
         vision.start()
@@ -762,7 +801,6 @@ class FishingBot:
         next_swipe = time.perf_counter()
         next_swing = time.perf_counter()      # 立刻开始摆
         next_click = time.perf_counter()
-        next_adj = time.perf_counter() + adj_gap
 
         while time.perf_counter() < end and self.running:
             # --- 节奏 1：摆杆（独立，一直摆）---
@@ -792,11 +830,10 @@ class FishingBot:
                 next_swipe = now + REEL_SWIPE_MS / 1000.0
 
             # --- 节奏 3：读图（调频率 / 斩杀 / 爆发）---
-            if time.perf_counter() >= next_adj:
-                next_adj = time.perf_counter() + adj_gap
-                v = vision.latest
-                if v is None or v[2] <= last_ts:
-                    continue                  # 还没有新帧
+            # 新帧一到立刻处理，不再等 650ms 的主循环采样节拍；
+            # 斩杀提示条只有两三秒，少等最多 650ms 才点得完 7~8 字。
+            v = vision.latest
+            if v is not None and v[2] > last_ts:
                 fill, img, last_ts = v
                 adj_n += 1
                 if fill is not None:
@@ -820,7 +857,6 @@ class FishingBot:
                     next_swing = now + swing_gap
                     next_click = now + 1.0 / max(0.2, qte_cps)
                     next_swipe = now + REEL_SWIPE_MS / 1000.0
-                    next_adj = now + adj_gap
                     continue
 
                 if fill is None:
@@ -903,10 +939,11 @@ class FishingBot:
                     if not license.is_unlocked() and used_n >= license.LIMIT:
                         self.log(f"  ! 使用次数已达上限 {license.LIMIT} 次")
                         raise StopBot("使用次数已达上限，需要解锁")
-                    dur = time.perf_counter() - getattr(self, "_battle_t0", time.perf_counter())
-                    last_f = getattr(self, "_last_fill", 0) or 0
-                    burst = last_f >= THR_LINE + 90
-                    if burst or dur < 8.0:
+                    bt = self._battle_t0
+                    dur = time.perf_counter() - bt if bt is not None else 0.0
+                    last_f = self._last_fill
+                    burst = last_f is not None and last_f >= THR_LINE + 90
+                    if burst or (bt is not None and dur < 8.0):
                         self.log(f"  [{self.cycles}/{self.max_cycles}] ⚠ 疑似爆线失败"
                                  f"（战斗 {dur:.1f}s，结束前条 {last_f}）")
                     else:
@@ -923,6 +960,7 @@ class FishingBot:
         except AdbError as e:
             self.log(f"✗ adb: {e}")
         finally:
+            self.running = False
             v = getattr(self, "_vision", None)
             if v is not None:
                 v.stop()
